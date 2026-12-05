@@ -1,8 +1,9 @@
 {
   "domain": "modbus_sniffer",
   "name": "Modbus Sniffer",
-  "version": "0.8.0",
-  "documentation": "https://github.com/filippo125",
+  "version": "0.8.1",
+  "documentation": "https://github.com/Filippo125/homeassistant-immergas-addon/blob/main/HAOS.md",
+  "issue_tracker": "https://github.com/Filippo125/homeassistant-immergas-addon/issues",
   "requirements": [],
   "codeowners": ["@filippo125"],
   "iot_class": "local_push",

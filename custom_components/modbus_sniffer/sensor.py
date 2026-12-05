@@ -19,6 +19,7 @@ from .const import (
     ATTR_RAW_VALUE,
     ATTR_REGISTER,
     ATTR_UNIT_ID,
+    CONF_CONFIRM_WRITES,
     CONF_CONNECTION_MODE,
     CONF_DEVICE,
     CONF_DEVICE_CLASS,
@@ -45,6 +46,7 @@ from .const import (
     DEFAULT_OFFSET,
     DEFAULT_PRECISION,
     DEFAULT_SCALE,
+    DEFAULT_SENSOR_TEMPLATES_BY_DEVICE,
     DEFAULT_SOURCE_HOST,
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT,
@@ -52,7 +54,6 @@ from .const import (
     DOMAIN,
     MODE_TCP,
     MODE_UDP,
-    SIGNAL_REGISTER_UPDATE,
 )
 from .hub import ModbusSnifferHub
 
@@ -147,6 +148,7 @@ SENSOR_SCHEMA = vol.Schema(
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
+        vol.Optional(CONF_CONFIRM_WRITES, default=False): cv.boolean,
         vol.Optional(CONF_CONNECTION_MODE, default=DEFAULT_CONNECTION_MODE): vol.In(
             [MODE_UDP, MODE_TCP]
         ),
@@ -199,6 +201,7 @@ async def async_setup_platform(
         sensors_conf,
         component_data,
         async_add_entities,
+        confirm_writes=config.get(CONF_CONFIRM_WRITES, False),
         instance_name=instance_name,
         device_type=device_type,
     )
@@ -246,6 +249,7 @@ async def async_setup_entry(
         instance_name=instance_name,
         device_type=device_type,
         entry_id=entry.entry_id,
+        confirm_writes=entry.options.get(CONF_CONFIRM_WRITES, entry.data.get(CONF_CONFIRM_WRITES, False)),
     )
 
 
@@ -258,6 +262,7 @@ async def _async_setup_sensors(
     component_data: Dict[str, Any],
     async_add_entities,
     *,
+    confirm_writes: bool,
     instance_name: Optional[str] = None,
     device_type: Optional[str] = None,
     entry_id: Optional[str] = None,
@@ -298,6 +303,7 @@ async def _async_setup_sensors(
                 hub_key,
                 component_data,
                 dict(validated),
+                confirm_writes=confirm_writes,
                 instance_name=instance_name,
                 device_type=device_type,
                 entry_id=entry_id,
@@ -325,11 +331,13 @@ class ModbusSnifferSensor(SensorEntity):
         component_data: Dict[str, Any],
         config: dict,
         *,
+        confirm_writes: bool,
         instance_name: Optional[str] = None,
         device_type: Optional[str] = None,
         entry_id: Optional[str] = None,
     ) -> None:
         self._hass = hass
+        self._confirm_writes = confirm_writes
         self._hub = hub
         self._hub_key = hub_key
         self._component_data = component_data
@@ -350,6 +358,14 @@ class ModbusSnifferSensor(SensorEntity):
         self._state_map = config.get(CONF_STATE_MAP) or {}
         self._unit = config.get(CONF_UNIT)
         self._device_class = config.get(CONF_DEVICE_CLASS)
+        temperature_classes = {"temperature", "temperature_delta"}
+        self._signed_temperature = (
+            self._device_class in temperature_classes or self._unit == "°C"
+        ) and any(
+            template[CONF_REGISTER] == self._register
+            and template.get(CONF_DEVICE_CLASS) in temperature_classes
+            for template in DEFAULT_SENSOR_TEMPLATES_BY_DEVICE.get(device_type, ())
+        )
         self._state_class = config.get(CONF_STATE_CLASS)
         self._icon = config.get(CONF_ICON)
         self._force_update = config.get(CONF_FORCE_UPDATE, False)
@@ -430,10 +446,10 @@ class ModbusSnifferSensor(SensorEntity):
     async def async_added_to_hass(self) -> None:
         self._unsubscribe = async_dispatcher_connect(
             self._hass,
-            SIGNAL_REGISTER_UPDATE,
+            self._hub.update_signal(self._confirm_writes),
             self._handle_register_update,
         )
-        existing = self._hub.get_register(self._unit_id, self._register)
+        existing = self._hub.get_register(self._unit_id, self._register, self._confirm_writes)
         if existing is not None:
             self._apply_new_value(existing)
 
@@ -469,8 +485,13 @@ class ModbusSnifferSensor(SensorEntity):
         if self._state_map:
             self._native_value = self._state_map.get(raw_value, str(raw_value))
         else:
-            scaled = raw_value * self._scale + self._offset
-            if self._precision is not None:
+            value = raw_value
+            if self._signed_temperature and value >= 0x8000:
+                value -= 0x10000
+            scaled = value * self._scale + self._offset
+            if self._precision == 0:
+                scaled = round(scaled)
+            elif self._precision is not None:
                 scaled = round(scaled, self._precision)
             self._native_value = scaled
         self.async_write_ha_state()

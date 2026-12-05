@@ -12,6 +12,7 @@
           "udp_port": "Porta UDP",
           "tcp_host": "Server TCP",
           "tcp_port": "Porta TCP",
+          "confirm_writes": "Aggiorna le scritture solo dopo conferma",
           "include_defaults": "Crea sensori predefiniti"
         }
       }
@@ -37,7 +38,8 @@
         "title": "Gestione sensori",
         "description": "Sensori configurati: {sensor_count}",
         "data": {
-          "action": "Azione"
+          "action": "Azione",
+          "confirm_writes": "Aggiorna le scritture solo dopo conferma"
         }
       },
       "add": {

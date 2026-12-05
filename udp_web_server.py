@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 from collections import Counter, deque
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import SimpleQueue
@@ -22,6 +23,105 @@ from itertools import count
 
 UDP_BUFFER_SIZE = 2048
 MESSAGE_HISTORY = 2
+
+# Registri del profilo Immergas Audax 12 documentato in HAOS.md.
+KNOWN_REGISTERS = {
+    1: "Temperatura esterna",
+    3: "Temperatura di ritorno",
+    4: "Temperatura di mandata",
+    5: "Temperatura refrigerante sullo scambiatore (probabile)",
+    48: "Temperatura impianto calcolata",
+    63: "Stato impianto",
+    401: "Setpoint di riscaldamento richiesto",
+}
+OPERATING_STATES = {
+    1: "Raffreddamento", 2: "Riscaldamento", 7: "Sbrinamento",
+    21: "OFF (da verificare)", 22: "Solo circolatore (da verificare)",
+}
+
+
+@dataclass
+class PendingRequest:
+    frame: bytes
+    expires: float
+
+
+class RegisterMonitor:
+    """Associa richieste e risposte RTU valide della stessa sorgente e unità."""
+
+    def __init__(self) -> None:
+        self.pending: dict[tuple[tuple[str, int], int], PendingRequest] = {}
+
+    def _match(self, frame: bytes, peer: tuple[str, int], now: float) -> tuple[int, bytes] | None:
+        unit, func = frame[:2]
+        key = (peer, unit)
+        previous = self.pending.pop(key, None)
+        if not 1 <= unit <= 247 or func not in (3, 6, 16):
+            return None
+
+        if previous and previous.frame[1] == func:
+            request = previous.frame
+            first = int.from_bytes(request[2:4], "big")
+            quantity = int.from_bytes(request[4:6], "big")
+            if func == 3 and frame[2] == 2 * quantity and len(frame) == 5 + frame[2]:
+                return first, frame[3:-2]
+            if func == 6 and frame == request:
+                return first, request[4:6]
+            if func == 16 and len(frame) == 8 and frame[:6] == request[:6]:
+                return first, request[7:-2]
+
+        quantity = int.from_bytes(frame[4:6], "big")
+        if func == 3:
+            is_request = len(frame) == 8 and 1 <= quantity <= 125
+        elif func == 6:
+            is_request = len(frame) == 8
+        else:
+            is_request = (1 <= quantity <= 123 and len(frame) == 9 + 2 * quantity
+                          and frame[6] == 2 * quantity)
+        if is_request:
+            self.pending[key] = PendingRequest(frame, now + 5)
+        return None
+
+    def observe(self, data: bytes, frames: list[bytes], peer: tuple[str, int], timestamp: str) -> list[dict]:
+        now = time.monotonic()
+        self.pending = {key: req for key, req in self.pending.items() if req.expires > now}
+        updates = []
+        end = 0
+        for frame in frames:
+            start = data.index(frame, end)
+            if start != end:
+                self.discard_peer(peer)
+            end = start + len(frame)
+            match = self._match(frame, peer, now)
+            if match is None:
+                continue
+            first, words = match
+            for offset in range(0, len(words), 2):
+                register = first + offset // 2
+                if register not in KNOWN_REGISTERS:
+                    continue
+                raw = int.from_bytes(words[offset:offset + 2], "big", signed=register != 63)
+                if register == 63:
+                    value = f"{OPERATING_STATES.get(raw, 'Stato sconosciuto')} ({raw})"
+                else:
+                    value = f"{raw / 10:.1f}".replace(".", ",") + " °C"
+                updates.append({
+                    "source": f"{peer[0]}:{peer[1]}",
+                    "unit": frame[0],
+                    "register": register,
+                    "value": value,
+                    "timestamp": timestamp,
+                })
+        if end != len(data):
+            self.discard_peer(peer)
+        return updates
+
+    def discard_peer(self, peer: tuple[str, int]) -> None:
+        self.pending = {key: req for key, req in self.pending.items() if key[0] != peer}
+
+
+register_monitor = RegisterMonitor()
+latest_registers: dict[tuple[str, int, int], dict] = {}
 
 subscribers: set[SimpleQueue[dict]] = set()
 subscribers_lock = threading.Lock()
@@ -157,9 +257,8 @@ def extract_fc03_reads(entries: Iterable[Tuple[str, bytes]]) -> List[dict]:
         if not data:
             continue
         frames, _ = split_modbus_frames(data)
-        frame_list = frames if frames else [data]
         pending_request: Optional[tuple[int, int]] = None
-        for frame in frame_list:
+        for frame in frames:
             if len(frame) < 3:
                 continue
             func = frame[1]
@@ -223,9 +322,8 @@ def extract_fc06_writes(entries: Iterable[Tuple[str, bytes]]) -> List[dict]:
         if not data:
             continue
         frames, _ = split_modbus_frames(data)
-        frame_list = frames if frames else [data]
         pending: Optional[Tuple[int, int]] = None
-        for frame in frame_list:
+        for frame in frames:
             if len(frame) < 3:
                 continue
             func = frame[1]
@@ -626,6 +724,7 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
 <head>
     <meta charset=\"utf-8\">
     <title>UDP Live Monitor</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
         :root { color-scheme: dark light; }
         body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 1.5rem; background: #111; color: #f8f9fa; }
@@ -636,14 +735,82 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
         tbody tr:nth-child(odd) { background: rgba(255, 255, 255, 0.03); }
         code { font-family: ui-monospace, SFMono-Regular, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
         .controls { margin-bottom: 1rem; }
+        .packet-list { overflow-x: auto; }
         button { background: #2563eb; border: none; color: white; padding: 0.5rem 1rem; border-radius: 0.25rem; cursor: pointer; }
         button:hover { background: #1d4ed8; }
         button:disabled { background: #4b5563; cursor: not-allowed; }
         .link-button { display: inline-block; margin-left: 0.5rem; background: #16a34a; color: white; padding: 0.5rem 1rem; border-radius: 0.25rem; text-decoration: none; }
         .link-button:hover { background: #15803d; }
         .note { font-size: 0.8rem; color: #f59e0b; }
+        #open-registers {
+            display: inline-flex; align-items: center; gap: .55rem; min-height: 2.5rem;
+            background: #99eee0; color: #093d37; border: 1px solid #6fcdbf;
+            border-radius: .6rem; font-weight: 700;
+        }
+        #open-registers:hover { background: #b7f7ec; }
+        .meter-icon {
+            display: inline-block; flex: none; width: 3px; height: 8px; margin: 0 6px;
+            background: currentColor; box-shadow: -5px 3px currentColor, 5px -3px currentColor;
+        }
+        #register-dialog {
+            --panel: #132227; --heading: #1b353b; --text: #eef6f5; --muted: #abc0c2;
+            --line: #345056; --accent: #88e5d4;
+            box-sizing: border-box; width: min(46rem, calc(100% - 1.5rem));
+            max-height: 88vh; max-height: 88dvh; padding: 0; overflow: hidden;
+            border: 1px solid var(--line); border-radius: 1.25rem;
+            background: var(--panel); color: var(--text); box-shadow: 0 2rem 6rem #03101355;
+        }
+        #register-dialog[open] { display: flex; flex-direction: column; }
+        #register-dialog::backdrop { background: #061015aa; backdrop-filter: blur(5px); }
+        html:has(#register-dialog[open]) { overflow: hidden; }
+        .register-header {
+            display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;
+            padding: 1.5rem; border-bottom: 1px solid var(--line);
+            background: linear-gradient(115deg, var(--heading), var(--panel));
+        }
+        .register-model { display: flex; align-items: center; gap: .6rem; font-size: .85rem; color: var(--accent); }
+        #register-title { font-size: clamp(1.6rem, 5vw, 2.1rem); line-height: 1.15; margin: .5rem 0 0; }
+        .register-close {
+            width: 2.75rem; height: 2.75rem; padding: 0; border: 1px solid var(--line);
+            border-radius: 50%; font: 1.65rem/1 system-ui; color: var(--text); background: var(--panel);
+        }
+        .register-close:hover { background: var(--heading); border-color: var(--accent); }
+        #register-dialog :focus-visible, #open-registers:focus-visible { outline: 3px solid #399eac; outline-offset: 3px; }
+        #registers { overflow: auto; overscroll-behavior: contain; padding: 0 1.5rem 1rem; }
+        #registers table { color: inherit; }
+        #registers caption { text-align: left; padding: 1.1rem 0; color: var(--muted); font-size: .85rem; }
+        #registers thead th { font-size: .75rem; color: var(--muted); font-weight: 600; }
+        #registers th, #registers td { padding: .65rem .5rem; border-bottom: 1px solid var(--line); }
+        #registers tr > :first-child { padding-left: 0; }
+        #registers tbody tr { background: transparent; }
+        #registers tbody th { font-weight: 550; }
+        #registers code { display: block; margin-top: .2rem; color: var(--muted); font-size: .73rem; font-weight: normal; }
+        .register-value { color: var(--accent); font-size: 1.1rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+        .register-time, .register-empty { font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+        .register-footer { padding: .7rem 1.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
+        .register-footer::before {
+            content: ''; display: inline-block; width: .5rem; height: .5rem; margin-right: .5rem;
+            border-radius: 50%; background: #cc9744;
+        }
+        .register-footer.connected::before { background: var(--accent); }
+        @media (max-width: 520px) {
+            .register-header { padding: 1rem; }
+            #registers { padding: 0 1rem .5rem; }
+            #registers table { font-size: .85rem; }
+            #registers thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+            #registers tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); padding: .7rem 0; border-bottom: 1px solid var(--line); }
+            #registers tbody th { grid-row: span 2; align-self: center; }
+            #registers tbody th, #registers td { padding: .1rem 0; border: 0; }
+            #registers td { text-align: right; }
+            .register-value { font-size: 1rem; }
+            .register-time { font-size: .72rem; }
+        }
         .summary { font-weight: 600; margin-bottom: 0.25rem; }
         @media (prefers-color-scheme: light) {
+            #register-dialog {
+                --panel: #fcfefd; --heading: #e2f4ef; --text: #162f34; --muted: #50696c;
+                --line: #ccdfdc; --accent: #096f60;
+            }
             body { background: #fafafa; color: #111; }
             tbody tr:nth-child(odd) { background: rgba(0, 0, 0, 0.03); }
             th, td { border-bottom: 1px solid #ddd; }
@@ -653,13 +820,29 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
 <body>
     <h1>UDP Live Monitor</h1>
     <p class=\"status\" id=\"status\">Connessione SSE: <strong>in attesa…</strong></p>
+    <dialog id="register-dialog" aria-labelledby="register-title">
+        <header class="register-header">
+            <div>
+                <div class="register-model"><span class="meter-icon" aria-hidden="true"></span>Immergas Audax 12</div>
+                <h2 id="register-title">Registri noti</h2>
+            </div>
+            <form method="dialog"><button class="register-close" aria-label="Chiudi registri" autofocus>×</button></form>
+        </header>
+        <div id="registers">In attesa dei dati…</div>
+        <div class="register-footer" id="register-status" role="status">Connessione in corso…</div>
+    </dialog>
+    <h2>Pacchetti ricevuti</h2>
     <div class=\"controls\">
-        <button id=\"togglePause\" type=\"button\">Pausa</button>
+        <button id="open-registers" type="button" aria-haspopup="dialog" aria-controls="register-dialog">
+            <span class="meter-icon" aria-hidden="true"></span>Registri noti
+        </button>
+        <button id=\"togglePause\" type=\"button\">Pausa pacchetti</button>
         <button id=\"downloadLog\" type=\"button\">Scarica log</button>
         <a class=\"link-button\" href=\"history\">Storico FC03</a>
         <a class=\"link-button\" href=\"history-06\">Storico FC06</a>
         <span id=\"totalCount\">Pacchetti ricevuti: 0</span>
     </div>
+    <div class="packet-list">
     <table>
         <thead>
             <tr>
@@ -674,12 +857,25 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
         </thead>
         <tbody id=\"events\"></tbody>
     </table>
+    </div>
     <script>
         const statusEl = document.getElementById('status');
         const tableBody = document.getElementById('events');
         const totalCount = document.getElementById('totalCount');
         const toggleButton = document.getElementById('togglePause');
         const downloadButton = document.getElementById('downloadLog');
+        const registerDialog = document.getElementById('register-dialog');
+        const registerStatus = document.getElementById('register-status');
+        document.getElementById('open-registers').addEventListener('click', (event) => {
+            event.currentTarget.focus({preventScroll: true});
+            registerDialog.showModal();
+        });
+        registerDialog.addEventListener('click', (event) => {
+            if (event.target !== registerDialog) return;
+            const rect = registerDialog.getBoundingClientRect();
+            if (event.clientX < rect.left || event.clientX > rect.right ||
+                event.clientY < rect.top || event.clientY > rect.bottom) registerDialog.close();
+        });
 
         let paused = false;
         let counter = 0;
@@ -687,6 +883,8 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
         const updateStatus = (text, ok) => {
             statusEl.innerHTML = `Connessione SSE: <strong>${text}</strong>`;
             statusEl.style.color = ok ? '#10b981' : '#ef4444';
+            registerStatus.textContent = ok ? 'Aggiornamenti in tempo reale' : 'Connessione interrotta · riconnessione in corso…';
+            registerStatus.classList.toggle('connected', ok);
         };
 
         const renderPayload = (payload) => {
@@ -720,12 +918,69 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
 
         const eventSource = new EventSource('events');
 
+        const registerPanel = document.getElementById('registers');
+        const registerGroups = new Map();
+        let catalog = {};
+        const addRegisterGroup = (key, title) => {
+            const table = document.createElement('table');
+            table.createCaption().textContent = title;
+            const header = table.createTHead().insertRow();
+            for (const label of ['Registro', 'Valore', 'Ultimo aggiornamento']) {
+                const th = document.createElement('th');
+                th.scope = 'col';
+                th.textContent = label;
+                header.appendChild(th);
+            }
+            const body = table.createTBody();
+            const rows = new Map();
+            for (const [address, description] of Object.entries(catalog)) {
+                const row = body.insertRow();
+                const name = document.createElement('th');
+                name.scope = 'row';
+                name.textContent = description;
+                const code = document.createElement('code');
+                code.textContent = address + ' · 0x' + Number(address).toString(16).toUpperCase().padStart(4, '0');
+                name.appendChild(code);
+                row.appendChild(name);
+                const value = row.insertCell();
+                value.className = 'register-empty';
+                value.textContent = 'In attesa';
+                const time = row.insertCell();
+                time.className = 'register-time';
+                time.textContent = '—';
+                rows.set(Number(address), {value, time});
+            }
+            registerPanel.appendChild(table);
+            registerGroups.set(key, rows);
+            return rows;
+        };
+        const updateRegisters = (samples) => {
+            for (const sample of samples) {
+                const key = sample.source + '/' + sample.unit;
+                if (registerGroups.delete('')) registerPanel.replaceChildren();
+                const rows = registerGroups.get(key) || addRegisterGroup(key, 'Unità ' + sample.unit + ' · ' + sample.source);
+                const row = rows.get(sample.register);
+                row.value.className = 'register-value';
+                row.value.textContent = sample.value;
+                row.time.textContent = sample.timestamp;
+            }
+        };
+        eventSource.addEventListener('registers', (event) => {
+            const snapshot = JSON.parse(event.data);
+            catalog = snapshot.catalog;
+            registerGroups.clear();
+            registerPanel.replaceChildren();
+            if (snapshot.samples.length) updateRegisters(snapshot.samples);
+            else addRegisterGroup('', 'In attesa della prima lettura o scrittura confermata');
+        });
+
         eventSource.onopen = () => updateStatus('connessa', true);
         eventSource.onerror = () => updateStatus('errore, tentativo di riconnessione…', false);
 
         eventSource.onmessage = (event) => {
-            if (paused) { return; }
             const payload = JSON.parse(event.data);
+            updateRegisters(payload.register_updates || []);
+            if (paused) { return; }
             counter += 1;
             totalCount.textContent = `Pacchetti ricevuti: ${counter}`;
 
@@ -749,7 +1004,7 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
 
         toggleButton.addEventListener('click', () => {
             paused = !paused;
-            toggleButton.textContent = paused ? 'Riprendi' : 'Pausa';
+            toggleButton.textContent = paused ? 'Riprendi pacchetti' : 'Pausa pacchetti';
             toggleButton.disabled = false;
         });
 
@@ -803,10 +1058,12 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
         with subscribers_lock:
             subscribers.add(queue)
             history_snapshot = list(message_history)
+            samples = list(latest_registers.values())
 
         try:
+            self._emit_event({"catalog": KNOWN_REGISTERS, "samples": samples}, event="registers")
             for item in history_snapshot:
-                self._emit_event(item)
+                self._emit_event({**item, "register_updates": []})
 
             while True:
                 item = queue.get()
@@ -817,9 +1074,10 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
             with subscribers_lock:
                 subscribers.discard(queue)
 
-    def _emit_event(self, payload: dict) -> None:
+    def _emit_event(self, payload: dict, event: str = "") -> None:
         data = json.dumps(payload, separators=(",", ":"))
-        message = f"data: {data}\n\n".encode("utf-8")
+        prefix = f"event: {event}\n" if event else ""
+        message = f"{prefix}data: {data}\n\n".encode("utf-8")
         self.wfile.write(message)
         self.wfile.flush()
 
@@ -1274,8 +1532,10 @@ class UdpToWebHandler(BaseHTTPRequestHandler):
 
 
 def broadcast(message: dict) -> None:
-    message_history.append(message)
     with subscribers_lock:
+        message_history.append(message)
+        for sample in message["register_updates"]:
+            latest_registers[sample["source"], sample["unit"], sample["register"]] = sample
         dead: list[SimpleQueue[dict]] = []
         for queue in subscribers:
             try:
@@ -1292,7 +1552,7 @@ def process_incoming_payload(data: bytes, addr: Tuple[str, int]) -> None:
 
     append_packet_log(timestamp, data)
 
-    frames, leftover = split_modbus_frames(data)
+    frames, _ = split_modbus_frames(data)
     has_split = bool(frames)
     raw_frames = frames if has_split else [data]
 
@@ -1415,9 +1675,6 @@ def process_incoming_payload(data: bytes, addr: Tuple[str, int]) -> None:
                 payload_notes.append(
                     f"{header} CRC errato (recv={info['crc_value']}, calc={info['crc_calc']})"
                 )
-        if leftover:
-            payload_notes.append(f"Residuo non decodificato: {format_bytes(leftover)}")
-
         address_hex = " / ".join(address_hex_list)
         function_hex = " / ".join(function_hex_list)
         function_label = None
@@ -1457,6 +1714,11 @@ def process_incoming_payload(data: bytes, addr: Tuple[str, int]) -> None:
         for info in frame_infos
     ]
 
+    if frames:
+        skipped = len(data) - sum(map(len, frames))
+        if skipped:
+            payload_notes.append(f"{skipped} byte fuori dai frame con CRC valido (vedi Raw).")
+
     message = {
         "seq": seq,
         "timestamp": timestamp,
@@ -1476,6 +1738,7 @@ def process_incoming_payload(data: bytes, addr: Tuple[str, int]) -> None:
         "crc_calc": crc_calc_str,
         "crc_value": crc_value_str,
         "frames": frames_payload,
+        "register_updates": register_monitor.observe(data, frames, addr, timestamp),
     }
 
     pdu_repr = message["pdu"] or ""

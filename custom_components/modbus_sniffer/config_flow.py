@@ -13,6 +13,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.const import CONF_NAME
 
 from .const import (
+    CONF_CONFIRM_WRITES,
     CONF_CONNECTION_MODE,
     CONF_DEVICE_CLASS,
     CONF_DEVICE_TYPE,
@@ -52,7 +53,7 @@ from .sensor import SENSOR_SCHEMA
 class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Gestisce il flusso di configurazione via UI."""
 
-    VERSION = 2
+    VERSION = 8
 
     async def async_step_user(self, user_input: Dict[str, Any] | None = None) -> FlowResult:
         errors: Dict[str, str] = {}
@@ -132,6 +133,7 @@ class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_DEVICE_TYPE: device_type,
                     CONF_CONNECTION_MODE: mode,
                     CONF_SENSORS: sensors,
+                    CONF_CONFIRM_WRITES: user_input.get(CONF_CONFIRM_WRITES, False),
                 }
                 if mode == MODE_TCP:
                     data[CONF_TCP_HOST] = conn_host
@@ -185,6 +187,7 @@ class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             )
 
+        schema_dict[vol.Required(CONF_CONFIRM_WRITES, default=user_input.get(CONF_CONFIRM_WRITES, False))] = bool
         schema_dict[vol.Optional(CONF_INCLUDE_DEFAULTS, default=user_input.get(CONF_INCLUDE_DEFAULTS, True))] = bool
 
         schema = vol.Schema(schema_dict)
@@ -204,7 +207,9 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
     """Gestisce l'options flow per la definizione dei sensori."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self._config_entry = config_entry
+        self._confirm_writes = config_entry.options.get(
+            CONF_CONFIRM_WRITES, config_entry.data.get(CONF_CONFIRM_WRITES, False)
+        )
         base = config_entry.options.get(CONF_SENSORS)
         if base is None:
             base = config_entry.data.get(CONF_SENSORS, [])
@@ -212,6 +217,7 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input: Dict[str, Any] | None = None) -> FlowResult:
         if user_input is not None:
+            self._confirm_writes = user_input[CONF_CONFIRM_WRITES]
             action = user_input["action"]
             if action == "add":
                 return await self.async_step_add()
@@ -224,7 +230,10 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
                 return await self._async_save()
 
         actions = ["finish", "add", "remove", "clear"]
-        schema = vol.Schema({vol.Required("action", default="finish"): vol.In(actions)})
+        schema = vol.Schema({
+            vol.Required("action", default="finish"): vol.In(actions),
+            vol.Required(CONF_CONFIRM_WRITES, default=self._confirm_writes): bool,
+        })
         return self.async_show_form(
             step_id="init",
             data_schema=schema,
@@ -299,7 +308,7 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
         )
 
     async def _async_save(self) -> FlowResult:
-        return self.async_create_entry(title="", data={CONF_SENSORS: self._sensors})
+        return self.async_create_entry(title="", data={CONF_SENSORS: self._sensors, CONF_CONFIRM_WRITES: self._confirm_writes})
 
     def _normalize_sensor_input(self, user_input: Mapping[str, Any]) -> Dict[str, Any]:
         sensor: Dict[str, Any] = {

@@ -13,12 +13,22 @@ Questo repository contiene un'integrazione custom per Home Assistant che permett
 2. Inserisci host e porta UDP su cui l'EW11 recapita i pacchetti (default `0.0.0.0:7777`).
 3. (Facoltativo) Seleziona la creazione automatica dei sensori di esempio.
 4. Dopo la configurazione iniziale puoi aprire le **Opzioni** dell'integrazione per aggiungere, rimuovere o azzerare i sensori tramite l'interfaccia grafica.
+## Quando aggiornare i sensori
+
+Nella configurazione iniziale e nelle **Opzioni** trovi **Aggiorna le scritture solo dopo conferma**. In YAML la stessa opzione si chiama `confirm_writes` e si applica ai sensori del blocco.
+
+- **Disattivata** (predefinita). Il sensore assume subito il valore di ogni richiesta di scrittura osservata, anche se l’unità la rifiuta.
+- **Attivata**. Il sensore si aggiorna quando lo sniffer riceve anche la risposta corretta dell’unità, entro cinque secondi. Una scrittura rifiutata, un broadcast o una risposta mancante lasciano il valore precedente. Per FC06 richiesta ed eco sono identiche sul filo: due frame identici consecutivi per la stessa unità possono essere indistinguibili da una ritrasmissione se si perdono pacchetti.
+
+Le letture FC03 aggiornano i sensori alla risposta in entrambe le modalità.
+
 ## Configurazione di esempio
 Aggiungi alla sezione `sensor:` del tuo `configuration.yaml` un blocco come il seguente (adatta nomi, scaling e state map alle tue esigenze):
 ```yaml
 sensor:
   - platform: modbus_sniffer
     udp_port: 7777  # porta su cui l'EW11 invia i pacchetti
+    confirm_writes: true
     sensors:
       - name: Temperatura esterna
         register: 0x0001
@@ -52,11 +62,42 @@ sensor:
           7: "Sbrinamento"
           21: "OFF"
           22: "Solo circolatore"
-      - name: Setpoint mandata
+      - name: Temperatura refrigerante sullo scambiatore
         register: 0x0005
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
+      - name: Setpoint di riscaldamento richiesto
+        register: 0x0191
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+      - name: Frequenza compressore
+        register: 0x0017
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "Hz"
+        device_class: frequency
+        state_class: measurement
+      - name: Velocità circolatore
+        register: 0x0055
+        precision: 0
+        unit_of_measurement: "%"
+        state_class: measurement
+      - name: Temperatura batteria parte alta
+        register: 0x000C
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+      - name: Temperatura batteria parte bassa
+        register: 0x000B
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
 ```
 > ℹ️  L'aggiunta tramite UI e quella YAML possono coesistere: i sensori creati via Opzioni verranno caricati automaticamente, mentre il blocco YAML consente di definire ulteriori sensori avanzati.
 ### Opzioni supportate per ogni sensore
@@ -71,13 +112,23 @@ sensor:
 ### Registri IMMERGAS AUDAX già osservati
 | Registro | Indirizzo | Descrizione | Note |
 | -------- | --------- | ----------- | ---- |
-| 1        | `0x0001`  | Temperatura esterna | Scala 0.1°C |
+| 1        | `0x0001`  | Temperatura esterna | Intero a 16 bit con segno, scala 0,1 °C. Ad esempio, `0xFFF6` vale −1,0 °C. |
 | 3        | `0x0003`  | Temperatura ritorno | Scala 0.1°C |
 | 4        | `0x0004`  | Temperatura mandata | Scala 0.1°C |
-| 5        | `0x0005`  | Setpoint mandata | Scala 0.1°C |
+| 5        | `0x0005`  | Temperatura refrigerante sullo scambiatore | Scala 0,1 °C, confermata sul pannello |
+| 11       | `0x000B`  | Temperatura batteria parte bassa | Intero con segno in decimi di grado. `0xFFFB` vale −0,5 °C. |
+| 12       | `0x000C`  | Temperatura batteria parte alta | Intero con segno in decimi di grado. `0x0037` vale +5,5 °C. |
+| 23       | `0x0017`  | Frequenza compressore | Frequenza effettiva, scala 0,1 Hz |
 | 48       | `0x0030`  | Temperatura impianto calcolata | Scala 0.1°C |
 | 63       | `0x003F`  | Stato impianto | `1=Raffreddamento`, `2=Riscaldamento`, `7=Sbrinamento`, `21=OFF`, `22=Solo circolatore` |
-Puoi arricchire la tabella aggiornando il file `appunti.md` con nuovi registri e scale rilevate durante l'analisi.
+| 85       | `0x0055`  | Velocità circolatore | Percentuale, scala 1 |
+| 401      | `0x0191` | Setpoint di riscaldamento richiesto | Scala 0.1°C |
+
+Il profilo Audax 0.6.0 include anche aspirazione e uscita compressore (9–10), inverter e surriscaldamento (14–16), frequenze massima e richiesta (21–22), ventole (27–28), controllo acqua (51–52), ingresso ON/OFF e flussostato (101 e 105), ore PdC e versione scheda (372 e 654). I registri diagnostici, tra cui 23 e 85, si aggiornano quando il pannello li interroga. Home Assistant mostra l’ultimo campione ricevuto. [Valori verificati sul pannello](appunti.md#riscontri-fotografici-del-4-dicembre-2026)
+
+La versione 0.7.0 porta il profilo predefinito a 70 sensori. Il registro 44 mostra la modalità richiesta dal pannello, mentre il 63 riporta lo stato della macchina. Dalla versione 0.8.0, 37 dei 43 registri grezzi hanno un nome descrittivo. La dicitura «probabile» indica le attribuzioni ancora da confermare sulla Audax. I sei indirizzi 801, 802, 807, 808, 809 e 811 mantengono il nome «Registro N (grezzo)». Tutti e 43 mostrano il valore intero da 0 a 65535. [Riscontri per indirizzo](appunti.md#identificazione-dei-43-registri-grezzi) Per esempio, un valore di 65535 corrisponde alla parola `0xFFFF`. Anche i parametri osservati nelle scritture sono sensori di sola lettura in Home Assistant. Il momento di aggiornamento segue l’opzione di conferma delle scritture.
+
+Al riavvio, le installazioni da interfaccia che usano il profilo predefinito ricevono i nuovi sensori. Le configurazioni YAML continuano a usare l’elenco `sensors` dichiarato nel file.
 ## Diagnostica
 - Imposta il logger `custom_components.modbus_sniffer` su livello `debug` per vedere i frame riconosciuti:
 ```yaml

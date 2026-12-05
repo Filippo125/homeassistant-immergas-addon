@@ -60,10 +60,11 @@ Usa `python udp_web_server.py --help` per la lista completa delle opzioni.
 
 ## Interfaccia web
 
+- Il pulsante **Registri noti** apre una finestra con descrizione, ultimo valore e ora di aggiornamento dei sette registri del profilo Immergas Audax 12, raggruppati per sorgente e unità Modbus. Le letture FC03 e le scritture FC06/FC16 confermate aggiornano i valori anche quando la finestra è chiusa o la vista pacchetti è in pausa. Un browser che si collega riceve subito i valori osservati dall'avvio del server.
 - **Dashboard in tempo reale**: tabella dei pacchetti ricevuti con dettagli sul payload
   Modbus, note diagnostiche e stato del CRC.
 - **History FC03/FC06**: pagine dedicate a letture holding register e scritture singole,
-  con filtri per intervallo di registri e timestamp.
+  con filtri per intervallo di registri e timestamp. Storico e statistiche considerano solo frame con CRC valido. Il CSV grezzo conserva anche i pacchetti corrotti.
 - **Download log**: scarica il file CSV generato per ulteriori analisi.
 
 ## Suggerimenti per la discovery

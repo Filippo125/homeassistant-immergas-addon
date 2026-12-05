@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Deque, Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -50,6 +49,16 @@ class RegisterValue:
         }
 
 
+@dataclass
+class PendingWrite:
+    """Dati della richiesta in attesa dell'eco FC06 o della risposta FC16."""
+
+    header: bytes
+    register: int
+    values: Sequence[int]
+    timestamp: float
+
+
 class _UDPProtocol(asyncio.DatagramProtocol):
     """Protocollo asincrono per ricevere datagrammi UDP."""
 
@@ -76,7 +85,10 @@ class ModbusSnifferHub:
         self._tcp_writer: Optional[asyncio.StreamWriter] = None
         self._stop_requested = False
         self._buffer = b""
-        self._pending_reads: Dict[int, Deque[Tuple[int, int, float]]] = defaultdict(deque)
+        self._source: Optional[str] = None
+        self._pending_reads: dict[int, tuple[int, int, float]] = {}
+        self._pending_writes: dict[int, PendingWrite] = {}
+        self._confirmed_values: Dict[Tuple[int, int], RegisterValue] = {}
         self._values: Dict[Tuple[int, int], RegisterValue] = {}
         self._lock = asyncio.Lock()
 
@@ -141,8 +153,12 @@ class ModbusSnifferHub:
                 except Exception:
                     pass
                 self._tcp_writer = None
-            self._buffer = b""
-            self._pending_reads.clear()
+            self._reset_stream()
+
+    def _reset_stream(self) -> None:
+        self._buffer = b""
+        self._pending_reads.clear()
+        self._pending_writes.clear()
 
     def handle_datagram(self, data: bytes, addr: Tuple[str, int]) -> None:
         """Elabora un datagramma UDP proveniente dallo sniffer."""
@@ -151,6 +167,9 @@ class ModbusSnifferHub:
     def _process_bytes(self, data: bytes, *, source: Optional[str] = None) -> None:
         if not data:
             return
+        if source != self._source:
+            self._reset_stream()
+            self._source = source
         payload = self._buffer + data
         frames, leftover = split_modbus_frames(payload)
         self._buffer = leftover
@@ -224,7 +243,7 @@ class ModbusSnifferHub:
                     except Exception:  # pylint: disable=broad-except
                         pass
                     self._tcp_writer = None
-                self._buffer = b""
+                self._reset_stream()
             if self._stop_requested:
                 break
             await asyncio.sleep(backoff)
@@ -233,76 +252,81 @@ class ModbusSnifferHub:
     def _handle_frame(self, frame: bytes) -> None:
         unit = frame[0]
         func = frame[1]
-        fc = func & 0x7F
-        now_monotonic = asyncio.get_running_loop().time()
+        now = asyncio.get_running_loop().time()
+        read = self._pending_reads.pop(unit, None)
+        write = self._pending_writes.pop(unit, None)
+        if func & 0x80:
+            return
 
-        if fc == 3:
+        if func == 3:
             request = parse_fc03_request(frame)
             if request:
-                _, start_addr, quantity = request
-                self._pending_reads[unit].append((start_addr, quantity, now_monotonic))
-                self._purge_old_requests(unit, now_monotonic)
+                _, register, quantity = request
+                if 1 <= quantity <= 125:
+                    self._pending_reads[unit] = (register, quantity, now)
                 return
             response = parse_fc03_response(frame)
-            if response:
+            if response and read:
+                register, quantity, timestamp = read
                 _, values = response
-                start_addr = self._pop_matching_request(unit, len(values), now_monotonic)
-                if start_addr is None:
-                    start_addr = 0
-                for offset, value in enumerate(values):
-                    register = start_addr + offset
-                    self._store_register(unit, register, value)
-                return
-        elif fc == 6:
+                if now - timestamp <= 5 and len(values) == quantity:
+                    for offset, value in enumerate(values):
+                        self._store_register(unit, register + offset, value, confirmed=False)
+                        self._store_register(unit, register + offset, value, confirmed=True)
+            return
+
+        # FC06 ripete la richiesta. FC16 restituisce unità, funzione, indirizzo e quantità.
+        if (
+            write is not None
+            and len(frame) == 8
+            and frame[:6] == write.header
+            and now - write.timestamp <= 5
+        ):
+            for offset, value in enumerate(write.values):
+                self._store_register(unit, write.register + offset, value, confirmed=True)
+            return
+
+        if func == 6:
             parsed = parse_fc06(frame)
-            if parsed:
-                _, register, value = parsed
-                self._store_register(unit, register, value)
+            if not parsed:
                 return
-        elif fc == 16:
-            write_multi = parse_fc16_request(frame)
-            if write_multi:
-                _, start_addr, values = write_multi
-                for offset, value in enumerate(values):
-                    register = start_addr + offset
-                    self._store_register(unit, register, value)
+            _, register, value = parsed
+            values = [value]
+        elif func == 16:
+            multi = parse_fc16_request(frame)
+            if not multi:
                 return
+            _, register, values = multi
         else:
-            # Altre funzioni non gestite ma potrebbe essere utile loggare in debug
-            _LOGGER.debug("Frame Modbus non gestito: func=0x%02X len=%d", func, len(frame))
+            return
 
-    def _purge_old_requests(self, unit: int, now: float) -> None:
-        queue = self._pending_reads[unit]
-        while queue and now - queue[0][2] > 5.0:
-            queue.popleft()
+        if unit != 0:
+            self._pending_writes[unit] = PendingWrite(frame[:6], register, values, now)
+        for offset, value in enumerate(values):
+            self._store_register(unit, register + offset, value, confirmed=False)
 
-    def _pop_matching_request(self, unit: int, values_len: int, now: float) -> Optional[int]:
-        queue = self._pending_reads[unit]
-        self._purge_old_requests(unit, now)
-        if not queue:
-            return None
-        start_addr, quantity, _ = queue.popleft()
-        if quantity and quantity < values_len:
-            return start_addr
-        return start_addr
+    def update_signal(self, confirmed: bool) -> str:
+        return f"{SIGNAL_REGISTER_UPDATE}:{self._mode}:{self._host}:{self._port}:{confirmed}"
 
-    def _store_register(self, unit_id: int, register: int, value: int) -> None:
+    def _store_register(self, unit_id: int, register: int, value: int, *, confirmed: bool) -> None:
+        cache = self._confirmed_values if confirmed else self._values
         key = (unit_id, register)
         updated_at = asyncio.get_running_loop().time()
-        self._values[key] = RegisterValue(unit_id, register, value, updated_at)
+        cache[key] = RegisterValue(unit_id, register, value, updated_at)
         _LOGGER.debug(
             "Aggiornamento registro unit=0x%02X reg=0x%04X val=%d",
             unit_id,
             register,
             value,
         )
-        async_dispatcher_send(self._hass, SIGNAL_REGISTER_UPDATE, unit_id, register, value)
+        async_dispatcher_send(self._hass, self.update_signal(confirmed), unit_id, register, value)
 
-    def get_register(self, unit_id: Optional[int], register: int) -> Optional[int]:
+    def get_register(self, unit_id: Optional[int], register: int, confirmed: bool = False) -> Optional[int]:
+        cache = self._confirmed_values if confirmed else self._values
         if unit_id is not None:
-            sample = self._values.get((unit_id, register))
+            sample = cache.get((unit_id, register))
             return sample.value if sample else None
-        for (uid, reg), sample in reversed(list(self._values.items())):
+        for (uid, reg), sample in reversed(list(cache.items())):
             if reg == register:
                 return sample.value
         return None

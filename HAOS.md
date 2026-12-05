@@ -128,7 +128,7 @@ Il profilo Audax 0.6.0 include anche aspirazione e uscita compressore (9–10), 
 
 La versione 0.7.0 porta il profilo predefinito a 70 sensori. Il registro 44 mostra la modalità richiesta dal pannello, mentre il 63 riporta lo stato della macchina. Dalla versione 0.8.0, 37 dei 43 registri grezzi hanno un nome descrittivo. La dicitura «probabile» indica le attribuzioni ancora da confermare sulla Audax. I sei indirizzi 801, 802, 807, 808, 809 e 811 mantengono il nome «Registro N (grezzo)». Tutti e 43 mostrano il valore intero da 0 a 65535. [Riscontri per indirizzo](appunti.md#identificazione-dei-43-registri-grezzi) Per esempio, un valore di 65535 corrisponde alla parola `0xFFFF`. Anche i parametri osservati nelle scritture sono sensori di sola lettura in Home Assistant. Il momento di aggiornamento segue l’opzione di conferma delle scritture.
 
-Al riavvio, le installazioni da interfaccia che usano il profilo predefinito ricevono i nuovi sensori. Le configurazioni YAML continuano a usare l’elenco `sensors` dichiarato nel file.
+Al riavvio dopo l’aggiornamento, Home Assistant aggiunge i nuovi registri alle installazioni da interfaccia che usano il profilo predefinito. In **Opzioni → Aggiungi i sensori predefiniti mancanti** puoi completare anche un elenco personalizzato. I sensori già configurati conservano le proprie impostazioni. Per aggiungere registri a una configurazione YAML, inseriscili nell’elenco `sensors` del file.
 ## Diagnostica
 - Imposta il logger `custom_components.modbus_sniffer` su livello `debug` per vedere i frame riconosciuti:
 ```yaml

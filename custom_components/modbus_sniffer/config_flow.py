@@ -8,11 +8,15 @@ from typing import Any, Dict, List
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.const import CONF_NAME
+from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig
 
+from . import add_missing_sensor_templates
 from .const import (
+    CONFIG_ENTRY_MINOR_VERSION,
+    CONFIG_ENTRY_VERSION,
     CONF_CONFIRM_WRITES,
     CONF_CONNECTION_MODE,
     CONF_DEVICE_CLASS,
@@ -53,7 +57,8 @@ from .sensor import SENSOR_SCHEMA
 class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Gestisce il flusso di configurazione via UI."""
 
-    VERSION = 8
+    VERSION = CONFIG_ENTRY_VERSION
+    MINOR_VERSION = CONFIG_ENTRY_MINOR_VERSION
 
     async def async_step_user(self, user_input: Dict[str, Any] | None = None) -> FlowResult:
         errors: Dict[str, str] = {}
@@ -132,6 +137,7 @@ class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_NAME: name,
                     CONF_DEVICE_TYPE: device_type,
                     CONF_CONNECTION_MODE: mode,
+                    CONF_INCLUDE_DEFAULTS: include_defaults,
                     CONF_SENSORS: sensors,
                     CONF_CONFIRM_WRITES: user_input.get(CONF_CONFIRM_WRITES, False),
                 }
@@ -210,6 +216,8 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
         self._confirm_writes = config_entry.options.get(
             CONF_CONFIRM_WRITES, config_entry.data.get(CONF_CONFIRM_WRITES, False)
         )
+        device_type = config_entry.data.get(CONF_DEVICE_TYPE, DEFAULT_DEVICE_TYPE)
+        self._default_sensors = DEFAULT_SENSOR_TEMPLATES_BY_DEVICE.get(device_type, [])
         base = config_entry.options.get(CONF_SENSORS)
         if base is None:
             base = config_entry.data.get(CONF_SENSORS, [])
@@ -221,6 +229,9 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
             action = user_input["action"]
             if action == "add":
                 return await self.async_step_add()
+            if action == "add_defaults":
+                add_missing_sensor_templates(self._sensors, self._default_sensors)
+                return await self._async_save()
             if action == "remove":
                 return await self.async_step_remove()
             if action == "clear":
@@ -229,9 +240,11 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
             if action == "finish":
                 return await self._async_save()
 
-        actions = ["finish", "add", "remove", "clear"]
+        actions = ["finish", "add", "add_defaults", "remove", "clear"]
         schema = vol.Schema({
-            vol.Required("action", default="finish"): vol.In(actions),
+            vol.Required("action", default="finish"): SelectSelector(
+                SelectSelectorConfig(options=actions, translation_key="sensor_action")
+            ),
             vol.Required(CONF_CONFIRM_WRITES, default=self._confirm_writes): bool,
         })
         return self.async_show_form(

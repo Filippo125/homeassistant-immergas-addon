@@ -32,6 +32,17 @@
       "already_configured": "Questo listener è già configurato."
     }
   },
+  "selector": {
+    "sensor_action": {
+      "options": {
+        "finish": "Salva",
+        "add": "Aggiungi sensore",
+        "add_defaults": "Aggiungi i sensori predefiniti mancanti",
+        "remove": "Rimuovi sensore",
+        "clear": "Rimuovi tutti i sensori"
+      }
+    }
+  },
   "options": {
     "step": {
       "init": {

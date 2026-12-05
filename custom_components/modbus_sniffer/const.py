@@ -3,6 +3,8 @@
 from homeassistant.const import CONF_NAME
 
 DOMAIN = "modbus_sniffer"
+CONFIG_ENTRY_VERSION = 8
+CONFIG_ENTRY_MINOR_VERSION = 2
 DATA_HUB = "hub"
 DATA_LISTENERS = "listeners"
 

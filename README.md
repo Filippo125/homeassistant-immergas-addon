@@ -44,6 +44,38 @@ reconnect (configurabile con `--tcp-reconnect-delay`).
 Una volta avviato, apri il browser su `http://<host>:8080` (porta configurabile con
 `--http-port`) per vedere il dashboard.
 
+### Polling attivo dei registri
+
+Per leggere periodicamente alcuni holding register, indica i loro indirizzi RTU
+in decimale o esadecimale. Questo esempio legge ritorno, mandata e setpoint
+dell'unità 11 ogni 10 secondi. Sostituisci host e porta con quelli del tuo gateway.
+
+```bash
+python3 udp_web_server.py --transport tcp --tcp-host 192.0.2.10 --tcp-port 7777 \
+  --poll-unit 11 --poll-registers 3,4,0x0191 --poll-interval 10
+```
+
+Il gateway deve trasportare **Modbus RTU trasparente** e supportare richieste e
+risposte. Un endpoint Modbus TCP nativo con intestazione MBAP richiede un protocollo
+diverso. Sul bus seriale usa il polling quando il server è l'unico master o quando
+un gateway coordina anche le richieste del pannello Immergas.
+
+Per un gateway UDP usa `--transport udp --poll-udp-host 192.0.2.10 --poll-udp-port 7777`
+al posto delle opzioni TCP. In polling il server usa una porta UDP locale effimera
+e il gateway deve rispondere a quella porta. Omettendo le opzioni di polling si
+avvia il consueto ascolto passivo.
+
+Il server invia una lettura FC03 per registro, nell'ordine indicato. L'intervallo
+è espresso in secondi tra gli inizi dei cicli, anche frazionari. Se un ciclo dura
+più dell'intervallo impostato, il successivo parte al termine del precedente.
+Il timeout per risposta si configura con `--poll-timeout` (default 2 secondi).
+Timeout e risposte non valide sono riportati in console. Il registro successivo
+viene interrogato su una nuova connessione o un nuovo socket UDP.
+
+La dashboard e il CSV mostrano richiesta e risposta insieme. **History FC03**
+permette di consultare anche gli indirizzi personalizzati. **Registri noti**
+mostra il valore decodificato per quelli inclusi nel profilo Audax.
+
 ## Argomenti principali
 
 | Opzione | Descrizione |

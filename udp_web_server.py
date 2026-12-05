@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import argparse
 import html
+import ipaddress
 import json
+import math
 import socket
 import threading
 import time
@@ -471,6 +473,15 @@ def split_modbus_frames(data: bytes) -> Tuple[List[bytes], bytes]:
         func = data[idx + 1] if idx + 1 < n else None
         max_len = min(256, n - idx)
         candidates = _candidate_frame_lengths(func, max_len)
+        # Un prefisso di 7 byte può avere per coincidenza un CRC valido.
+        # Se segue la risposta FC03 attesa, verifica prima la richiesta completa.
+        if func == 3 and n - idx >= 13 and data[idx + 8] == data[idx]:
+            quantity = int.from_bytes(data[idx + 4:idx + 6], "big")
+            reply_function, byte_count = data[idx + 9:idx + 11]
+            if 1 <= quantity <= 125 and (reply_function == 0x83 or
+                                         (reply_function == 3 and byte_count == 2 * quantity)):
+                candidates.remove(8)
+                candidates.insert(0, 8)
         found = False
         for length in candidates:
             if idx + length > n:
@@ -1874,6 +1885,105 @@ def tcp_client_listener(
         time.sleep(reconnect_delay)
 
 
+@dataclass(frozen=True)
+class PollConfig:
+    transport: str
+    host: str
+    port: int
+    unit: int
+    registers: tuple[int, ...]
+    interval: float
+    timeout: float
+
+
+def poll_register_list(raw: str) -> tuple[int, ...]:
+    registers = []
+    for token in raw.split(","):
+        address = parse_address_value(token.strip())
+        if address is None or not 0 <= address <= 65535:
+            raise argparse.ArgumentTypeError(f"Indirizzo registro non valido: {token!r}")
+        if address not in registers:
+            registers.append(address)
+    return tuple(registers)
+
+
+def open_poll_socket(config: PollConfig) -> socket.socket:
+    endpoint = (config.host, config.port)
+    if config.transport == "tcp":
+        return socket.create_connection(endpoint, timeout=config.timeout)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(config.timeout)
+        address = ipaddress.IPv4Address(socket.gethostbyname(config.host))
+        if address.is_multicast or address.is_unspecified or int(address) == 0xFFFFFFFF:
+            raise ValueError("Il polling UDP richiede un gateway unicast")
+        sock.connect((str(address), config.port))
+    except (OSError, ValueError):
+        sock.close()
+        raise
+    return sock
+
+
+def read_poll_response(sock: socket.socket, config: PollConfig) -> bytes:
+    if config.transport == "udp":
+        frame = sock.recv(256)
+    else:
+        # Una risposta FC03 per una parola occupa 7 byte, un'eccezione 5.
+        deadline = time.monotonic() + config.timeout
+        data = bytearray()
+        length = 2
+        while len(data) < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Risposta RTU incompleta")
+            sock.settimeout(remaining)
+            chunk = sock.recv(length - len(data))
+            if not chunk:
+                raise ConnectionError("Connessione chiusa durante la risposta")
+            data.extend(chunk)
+            if len(data) == 2:
+                if data[0] != config.unit or data[1] not in (3, 0x83):
+                    raise ValueError("Risposta di unità o funzione inattesa")
+                length = 5 if data[1] == 0x83 else 7
+        frame = bytes(data)
+    valid_read = len(frame) == 7 and frame[:3] == bytes((config.unit, 3, 2))
+    valid_exception = len(frame) == 5 and frame[:2] == bytes((config.unit, 0x83))
+    if not (valid_read or valid_exception) or compute_crc(frame[:-2]) != int.from_bytes(frame[-2:], "little"):
+        raise ValueError(f"Risposta FC03 non valida: {format_bytes(frame)}")
+    return frame
+
+
+def poll_registers(config: PollConfig, stop: threading.Event) -> None:
+    sock = None
+    try:
+        while not stop.is_set():
+            next_cycle = time.monotonic() + config.interval
+            for register in config.registers:
+                if stop.is_set():
+                    return
+                try:
+                    if sock is None:
+                        sock = open_poll_socket(config)
+                    peer = sock.getpeername()
+                    body = bytes((config.unit, 3)) + register.to_bytes(2, "big") + b"\x00\x01"
+                    request = body + compute_crc(body).to_bytes(2, "little")
+                    sock.settimeout(config.timeout)
+                    sock.sendall(request)
+                    response = read_poll_response(sock, config)
+                except (OSError, ValueError) as exc:
+                    print(f"Polling {config.host}:{config.port} unità {config.unit} registro {register}: {exc}")
+                    if sock is not None:
+                        sock.close()
+                        sock = None
+                    continue
+                # La coppia completa conserva l'indirizzo anche nello storico CSV.
+                process_incoming_payload(request + response, peer)
+            stop.wait(max(0, next_cycle - time.monotonic()))
+    finally:
+        if sock is not None:
+            sock.close()
+
+
 def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Web dashboard per flusso Modbus via UDP/TCP")
     parser.add_argument(
@@ -1921,7 +2031,40 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         default="packets_log.csv",
         help="Percorso del file CSV (timestamp,payload_hex) per memorizzare i pacchetti",
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--poll-registers", type=poll_register_list, metavar="REG,REG,...",
+                        help="Attiva le letture FC03 degli indirizzi decimali o esadecimali indicati")
+    parser.add_argument("--poll-interval", type=float, help="Secondi tra gli inizi di due cicli (default 10)")
+    parser.add_argument("--poll-unit", type=int, help="Indirizzo unità da interrogare (default 11)")
+    parser.add_argument("--poll-timeout", type=float, help="Timeout di risposta in secondi (default 2)")
+    parser.add_argument("--poll-udp-host", help="Gateway RTU remoto per il polling UDP")
+    parser.add_argument("--poll-udp-port", type=int, help="Porta del gateway UDP (default 7777)")
+    args = parser.parse_args(argv)
+    args.poll = None
+    if args.poll_registers is None:
+        if any(value is not None for value in (args.poll_unit, args.poll_interval, args.poll_timeout,
+                                                args.poll_udp_host, args.poll_udp_port)):
+            parser.error("Le opzioni di polling richiedono --poll-registers")
+        return args
+    interval = 10.0 if args.poll_interval is None else args.poll_interval
+    timeout = 2.0 if args.poll_timeout is None else args.poll_timeout
+    unit = 11 if args.poll_unit is None else args.poll_unit
+    if not all(math.isfinite(value) and 0 < value <= threading.TIMEOUT_MAX for value in (interval, timeout)):
+        parser.error("Intervallo e timeout devono essere durate positive valide")
+    if not 1 <= unit <= 247:
+        parser.error("--poll-unit deve essere compreso tra 1 e 247")
+    if args.transport == "udp":
+        if not args.poll_udp_host or args.udp_multicast_group:
+            parser.error("Il polling UDP richiede --poll-udp-host e una connessione unicast")
+        host = args.poll_udp_host
+        port = 7777 if args.poll_udp_port is None else args.poll_udp_port
+    else:
+        if args.poll_udp_host is not None or args.poll_udp_port is not None:
+            parser.error("--poll-udp-host e --poll-udp-port richiedono il trasporto UDP")
+        host, port = args.tcp_host, args.tcp_port
+    if not 1 <= port <= 65535:
+        parser.error("La porta di polling deve essere compresa tra 1 e 65535")
+    args.poll = PollConfig(args.transport, host, port, unit, args.poll_registers, interval, timeout)
+    return args
 
 
 def main() -> None:
@@ -1943,7 +2086,13 @@ def main() -> None:
     else:
         PACKET_LOG_PATH = None
 
-    if args.transport == "udp":
+    stop = threading.Event()
+    if args.poll:
+        print(f"Polling FC03 {args.transport.upper()} verso {args.poll.host}:{args.poll.port}, "
+              f"unità {args.poll.unit}, registri {args.poll.registers}, ciclo {args.poll.interval} s")
+        listener_target = poll_registers
+        listener_args = (args.poll, stop)
+    elif args.transport == "udp":
         print("Modalità di acquisizione: UDP")
         listener_target = udp_listener
         listener_args = (
@@ -1968,10 +2117,9 @@ def main() -> None:
         daemon=True,
         name=f"{args.transport.upper()}-listener",
     )
-    listener_thread.start()
-
     server_address = (args.http_host, args.http_port)
     httpd = ThreadingHTTPServer(server_address, UdpToWebHandler)
+    listener_thread.start()
     print(f"Server HTTP disponibile su http://{args.http_host}:{args.http_port}")
     print("Premi CTRL+C per terminare.")
 
@@ -1980,6 +2128,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nChiusura in corso…")
     finally:
+        stop.set()
         httpd.server_close()
 
 

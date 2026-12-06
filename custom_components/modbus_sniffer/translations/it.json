@@ -13,7 +13,11 @@
           "tcp_host": "Server TCP",
           "tcp_port": "Porta TCP",
           "confirm_writes": "Aggiorna le scritture solo dopo conferma",
-          "include_defaults": "Crea sensori predefiniti"
+          "include_defaults": "Crea sensori predefiniti",
+          "power_sensor": "Sensore di potenza elettrica"
+        },
+        "data_description": {
+          "power_sensor": "Seleziona il sensore di potenza istantanea della pompa di calore (W o kW) per attivare i consumi e i tempi per fase."
         }
       }
     },
@@ -22,6 +26,7 @@
       "invalid_device_type": "Tipologia di apparato non valida.",
       "invalid_connection_mode": "Modalità di connessione non valida.",
       "invalid_port": "Porta non valida.",
+      "invalid_power_sensor": "Seleziona un sensore di potenza istantanea con unità W, kW o mW.",
       "invalid_sensor": "Controlla i valori inseriti per il sensore.",
       "invalid_state_map": "Formato non valido: usa coppie chiave=valore separate da virgole.",
       "invalid_precision": "Precisione non valida.",
@@ -50,7 +55,11 @@
         "description": "Sensori configurati: {sensor_count}",
         "data": {
           "action": "Azione",
-          "confirm_writes": "Aggiorna le scritture solo dopo conferma"
+          "confirm_writes": "Aggiorna le scritture solo dopo conferma",
+          "power_sensor": "Sensore di potenza elettrica"
+        },
+        "data_description": {
+          "power_sensor": "Seleziona il sensore di potenza istantanea della pompa di calore (W o kW). Svuota il campo per disattivare i conteggi per fase."
         }
       },
       "add": {
@@ -79,6 +88,7 @@
       }
     },
     "error": {
+      "invalid_power_sensor": "Seleziona un sensore di potenza istantanea con unità W, kW o mW.",
       "invalid_sensor": "Controlla i valori inseriti per il sensore.",
       "invalid_state_map": "Formato non valido: usa coppie chiave=valore separate da virgole.",
       "invalid_precision": "Precisione non valida.",

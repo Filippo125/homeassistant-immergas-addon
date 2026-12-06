@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import deepcopy
+from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
@@ -29,8 +30,18 @@ from .const import (
     DEFAULT_UDP_PORT,
     DOMAIN,
 )
+from .hub import async_release_hub
+from .phase_statistics import PhaseStatistics, phase_statistics_store
 
 PLATFORMS: list[str] = ["sensor"]
+
+
+@dataclass
+class ModbusSnifferRuntimeData:
+    """Risorse condivise dalle entità di una config entry."""
+
+    hub_key: tuple[str, str, int]
+    statistics: PhaseStatistics | None
 
 
 def _ensure_domain_data(hass: HomeAssistant) -> dict:
@@ -126,5 +137,17 @@ async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Rimuove una config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    return unload_ok
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    if (runtime_data := getattr(entry, "runtime_data", None)) is not None:
+        try:
+            if runtime_data.statistics is not None:
+                await runtime_data.statistics.async_stop()
+        finally:
+            await async_release_hub(hass.data[DOMAIN], runtime_data.hub_key)
+    return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Elimina i contatori salvati quando si elimina l'istanza."""
+    await phase_statistics_store(hass, entry.entry_id).async_remove()

@@ -12,13 +12,17 @@ from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import PlatformNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.typing import ConfigType
 
+from . import ModbusSnifferRuntimeData
 from .const import (
     ATTR_RAW_VALUE,
     ATTR_REGISTER,
     ATTR_UNIT_ID,
+    AUDAX_PHASES,
+    AUDAX_STATUS_REGISTER,
     CONF_CONFIRM_WRITES,
     CONF_CONNECTION_MODE,
     CONF_DEVICE,
@@ -27,6 +31,7 @@ from .const import (
     CONF_FORCE_UPDATE,
     CONF_ICON,
     CONF_OFFSET,
+    CONF_POWER_SENSOR,
     CONF_PRECISION,
     CONF_REGISTER,
     CONF_SCALE,
@@ -50,12 +55,19 @@ from .const import (
     DEFAULT_SOURCE_HOST,
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT,
+    DEVICE_TYPE_IMMERGAS_AUDAX_12,
     DEVICE_TYPE_LABELS,
     DOMAIN,
     MODE_TCP,
     MODE_UDP,
 )
-from .hub import ModbusSnifferHub
+from .hub import ModbusSnifferHub, async_release_hub
+from .phase_statistics import (
+    DEFROST_SENSORS,
+    DefrostSummarySensor,
+    PhaseStatistics,
+    PhaseStatisticsSensor,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -230,7 +242,12 @@ async def async_setup_entry(
     instance_name = (entry.data.get(CONF_NAME) or "").strip() or None
     device_type = entry.data.get(CONF_DEVICE_TYPE, DEFAULT_DEVICE_TYPE)
     sensors_conf: Iterable[dict] = entry.options.get(CONF_SENSORS, entry.data.get(CONF_SENSORS, []))
-    if not sensors_conf:
+    power_sensor = entry.options.get(CONF_POWER_SENSOR, entry.data.get(CONF_POWER_SENSOR))
+    statistics = None
+    if power_sensor and device_type == DEVICE_TYPE_IMMERGAS_AUDAX_12:
+        statistics = PhaseStatistics(hass, entry.entry_id, power_sensor)
+        await statistics.async_restore()
+    if not sensors_conf and statistics is None:
         _LOGGER.warning(
             "Nessun sensore definito per l'entry Modbus Sniffer %s (%s:%s)",
             entry.title,
@@ -238,7 +255,7 @@ async def async_setup_entry(
             port,
         )
         return
-    await _async_setup_sensors(
+    hub_key = await _async_setup_sensors(
         hass,
         mode,
         host,
@@ -250,7 +267,10 @@ async def async_setup_entry(
         device_type=device_type,
         entry_id=entry.entry_id,
         confirm_writes=entry.options.get(CONF_CONFIRM_WRITES, entry.data.get(CONF_CONFIRM_WRITES, False)),
+        statistics=statistics,
     )
+    if hub_key is not None:
+        entry.runtime_data = ModbusSnifferRuntimeData(hub_key, statistics)
 
 
 async def _async_setup_sensors(
@@ -266,10 +286,23 @@ async def _async_setup_sensors(
     instance_name: Optional[str] = None,
     device_type: Optional[str] = None,
     entry_id: Optional[str] = None,
-) -> None:
+    statistics: PhaseStatistics | None = None,
+) -> tuple[str, str, int] | None:
     hubs: Dict[Tuple[str, str, int], ModbusSnifferHub] = component_data[DATA_HUB]
     listeners: Dict[Tuple[str, str, int], int] = component_data[DATA_LISTENERS]
     hub_key = (mode, host, int(port))
+
+    validated_sensors = []
+    for sensor_conf in sensors_conf:
+        try:
+            validated_sensors.append(SENSOR_SCHEMA(sensor_conf))
+        except vol.Invalid as err:
+            _LOGGER.error(
+                "Configurazione sensore non valida per %s:%s -> %s", host, port, err
+            )
+    if not validated_sensors and statistics is None:
+        _LOGGER.warning("Nessun sensore valido configurato per %s:%s", host, port)
+        return None
 
     hub = hubs.get(hub_key)
     if hub is None:
@@ -287,15 +320,8 @@ async def _async_setup_sensors(
         else:
             _LOGGER.info("Listener TCP Modbus Sniffer verso %s:%s avviato", host, port)
 
-    entities: List[ModbusSnifferSensor] = []
-    for sensor_conf in sensors_conf:
-        try:
-            validated = SENSOR_SCHEMA(sensor_conf)
-        except vol.Invalid as err:
-            _LOGGER.error(
-                "Configurazione sensore non valida per %s:%s -> %s", host, port, err
-            )
-            continue
+    entities: List[SensorEntity] = []
+    for validated in validated_sensors:
         entities.append(
             ModbusSnifferSensor(
                 hass,
@@ -310,12 +336,32 @@ async def _async_setup_sensors(
             )
         )
 
-    if not entities:
-        _LOGGER.warning("Nessun sensore valido configurato per %s:%s", host, port)
-        return
-
-    listeners[hub_key] = listeners.get(hub_key, 0) + len(entities)
+    listeners[hub_key] += 1 if entry_id is not None else len(entities)
+    if statistics is not None:
+        status_units = {
+            sensor.get(CONF_UNIT_ID)
+            for sensor in validated_sensors
+            if sensor[CONF_REGISTER] == AUDAX_STATUS_REGISTER
+        }
+        unit_id = next(iter(status_units)) if len(status_units) == 1 else None
+        device_info = DeviceInfo(
+            identifiers={(DOMAIN, statistics.entry_id)},
+            name=instance_name or DEVICE_TYPE_LABELS[DEVICE_TYPE_IMMERGAS_AUDAX_12],
+            model=DEVICE_TYPE_LABELS[DEVICE_TYPE_IMMERGAS_AUDAX_12],
+        )
+        statistics.async_start(hub, unit_id, confirm_writes)
+        entities.extend(
+            PhaseStatisticsSensor(statistics, device_info, phase, energy=energy, daily=daily)
+            for phase in AUDAX_PHASES
+            for energy in (True, False)
+            for daily in (True, False)
+        )
+        entities.extend(
+            DefrostSummarySensor(statistics, device_info, description)
+            for description in DEFROST_SENSORS
+        )
     async_add_entities(entities)
+    return hub_key
 
 
 class ModbusSnifferSensor(SensorEntity):
@@ -457,19 +503,8 @@ class ModbusSnifferSensor(SensorEntity):
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
-        listeners: Dict[Tuple[str, str, int], int] = self._component_data.get(DATA_LISTENERS, {})
-        hubs: Dict[Tuple[str, str, int], ModbusSnifferHub] = self._component_data.get(DATA_HUB, {})
-        count = listeners.get(self._hub_key)
-        if count is None:
-            return
-        count -= 1
-        if count <= 0:
-            listeners.pop(self._hub_key, None)
-            hub = hubs.pop(self._hub_key, None)
-            if hub:
-                await hub.async_stop()
-        else:
-            listeners[self._hub_key] = count
+        if self._entry_id is None:
+            await async_release_hub(self._component_data, self._hub_key)
 
     @callback
     def _handle_register_update(self, unit_id: int, register: int, value: int) -> None:

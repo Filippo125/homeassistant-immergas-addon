@@ -8,10 +8,20 @@ from typing import Any, Dict, List
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.const import CONF_NAME
-from homeassistant.core import callback
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    CONF_NAME,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    SelectSelector,
+    SelectSelectorConfig,
+)
 
 from . import add_missing_sensor_templates
 from .const import (
@@ -25,6 +35,7 @@ from .const import (
     CONF_ICON,
     CONF_INCLUDE_DEFAULTS,
     CONF_OFFSET,
+    CONF_POWER_SENSOR,
     CONF_PRECISION,
     CONF_REGISTER,
     CONF_SCALE,
@@ -51,7 +62,21 @@ from .const import (
     MODE_TCP,
     MODE_UDP,
 )
+from .phase_statistics import POWER_UNITS
 from .sensor import SENSOR_SCHEMA
+
+
+def _is_power_sensor(hass: HomeAssistant, entity_id: str) -> bool:
+    state = hass.states.get(entity_id)
+    if not entity_id.startswith("sensor.") or state is None:
+        return False
+    unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+    return unit in POWER_UNITS or (
+        unit is None and state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+    )
+
+
+_POWER_SENSOR_SELECTOR = EntitySelector(EntitySelectorConfig(filter={"domain": "sensor"}))
 
 
 class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -69,6 +94,9 @@ class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         submitted = CONF_NAME in user_input
         if submitted:
+            power_sensor = user_input.get(CONF_POWER_SENSOR)
+            if power_sensor and not _is_power_sensor(self.hass, power_sensor):
+                errors[CONF_POWER_SENSOR] = "invalid_power_sensor"
             name_raw = user_input.get(CONF_NAME, "")
             name = name_raw.strip() if isinstance(name_raw, str) else ""
             if not name:
@@ -141,6 +169,8 @@ class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_SENSORS: sensors,
                     CONF_CONFIRM_WRITES: user_input.get(CONF_CONFIRM_WRITES, False),
                 }
+                if power_sensor:
+                    data[CONF_POWER_SENSOR] = power_sensor
                 if mode == MODE_TCP:
                     data[CONF_TCP_HOST] = conn_host
                     data[CONF_TCP_PORT] = conn_port
@@ -195,11 +225,12 @@ class ModbusSnifferConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         schema_dict[vol.Required(CONF_CONFIRM_WRITES, default=user_input.get(CONF_CONFIRM_WRITES, False))] = bool
         schema_dict[vol.Optional(CONF_INCLUDE_DEFAULTS, default=user_input.get(CONF_INCLUDE_DEFAULTS, True))] = bool
+        schema_dict[vol.Optional(CONF_POWER_SENSOR)] = _POWER_SENSOR_SELECTOR
 
         schema = vol.Schema(schema_dict)
         return self.async_show_form(
             step_id="user",
-            data_schema=schema,
+            data_schema=self.add_suggested_values_to_schema(schema, user_input),
             errors=errors,
         )
 
@@ -216,6 +247,9 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
         self._confirm_writes = config_entry.options.get(
             CONF_CONFIRM_WRITES, config_entry.data.get(CONF_CONFIRM_WRITES, False)
         )
+        self._power_sensor = config_entry.options.get(
+            CONF_POWER_SENSOR, config_entry.data.get(CONF_POWER_SENSOR)
+        )
         device_type = config_entry.data.get(CONF_DEVICE_TYPE, DEFAULT_DEVICE_TYPE)
         self._default_sensors = DEFAULT_SENSOR_TEMPLATES_BY_DEVICE.get(device_type, [])
         base = config_entry.options.get(CONF_SENSORS)
@@ -224,8 +258,18 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
         self._sensors: List[dict] = [dict(sensor) for sensor in base]
 
     async def async_step_init(self, user_input: Dict[str, Any] | None = None) -> FlowResult:
+        errors: Dict[str, str] = {}
         if user_input is not None:
             self._confirm_writes = user_input[CONF_CONFIRM_WRITES]
+            power_sensor = user_input.get(CONF_POWER_SENSOR)
+            if (
+                power_sensor
+                and power_sensor != self._power_sensor
+                and not _is_power_sensor(self.hass, power_sensor)
+            ):
+                errors[CONF_POWER_SENSOR] = "invalid_power_sensor"
+        if user_input is not None and not errors:
+            self._power_sensor = power_sensor
             action = user_input["action"]
             if action == "add":
                 return await self.async_step_add()
@@ -246,10 +290,14 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
                 SelectSelectorConfig(options=actions, translation_key="sensor_action")
             ),
             vol.Required(CONF_CONFIRM_WRITES, default=self._confirm_writes): bool,
+            vol.Optional(CONF_POWER_SENSOR): _POWER_SENSOR_SELECTOR,
         })
         return self.async_show_form(
             step_id="init",
-            data_schema=schema,
+            data_schema=self.add_suggested_values_to_schema(
+                schema, user_input or {CONF_POWER_SENSOR: self._power_sensor}
+            ),
+            errors=errors,
             description_placeholders={"sensor_count": str(len(self._sensors))},
         )
 
@@ -321,7 +369,14 @@ class ModbusSnifferOptionsFlowHandler(config_entries.OptionsFlow):
         )
 
     async def _async_save(self) -> FlowResult:
-        return self.async_create_entry(title="", data={CONF_SENSORS: self._sensors, CONF_CONFIRM_WRITES: self._confirm_writes})
+        return self.async_create_entry(
+            title="",
+            data={
+                CONF_SENSORS: self._sensors,
+                CONF_CONFIRM_WRITES: self._confirm_writes,
+                CONF_POWER_SENSOR: self._power_sensor,
+            },
+        )
 
     def _normalize_sensor_input(self, user_input: Mapping[str, Any]) -> Dict[str, Any]:
         sensor: Dict[str, Any] = {

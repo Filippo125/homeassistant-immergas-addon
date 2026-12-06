@@ -13,6 +13,30 @@ Questo repository contiene un'integrazione custom per Home Assistant che permett
 2. Inserisci host e porta UDP su cui l'EW11 recapita i pacchetti (default `0.0.0.0:7777`).
 3. (Facoltativo) Seleziona la creazione automatica dei sensori di esempio.
 4. Dopo la configurazione iniziale puoi aprire le **Opzioni** dell'integrazione per aggiungere, rimuovere o azzerare i sensori tramite l'interfaccia grafica.
+
+## Consumo e durata per fase dell'Audax
+
+Nella configurazione iniziale o in **Impostazioni → Dispositivi e servizi → Modbus Sniffer → Configura**, scegli **Sensore di potenza elettrica** e salva. Seleziona l'entità di un misuratore dedicato all'Audax che pubblica la potenza istantanea in W o kW.
+
+Per ciascuna fase del registro `0x003F` (riscaldamento, raffreddamento, sbrinamento, solo circolatore e OFF) l'integrazione aggiunge quattro entità:
+
+- **Consumo oggi** e **Tempo oggi** in kWh e ore, azzerati a mezzanotte nel fuso orario di Home Assistant.
+- **Consumo totale** e **Tempo totale** in kWh e ore, conservati durante i riavvii. Le entità cumulative alimentano le statistiche a lungo termine per confrontare giorni, settimane e mesi.
+
+Per vedere quanto è durata la fase di sbrinamento oggi, apri **Tempo Sbrinamento oggi**. La stima del consumo usa l'ultima lettura valida di potenza fino al campione successivo. Se il misuratore diventa indisponibile, continua il conteggio delle ore. Dopo un minuto senza letture del registro di stato, entrambi i conteggi si sospendono fino alla prossima lettura. Il conteggio parte dall'attivazione.
+
+### Riepilogo sbrinamenti
+
+L'integrazione mostra **Cicli sbrinamento oggi**, **Durata media sbrinamento oggi** in minuti e **Consumo ultimo sbrinamento** in kWh. Ogni ciclo viene assegnato al giorno in cui termina. Se attraversa la mezzanotte, la media include la sua durata completa. Il consumo dell'ultimo ciclo resta visibile fino alla conclusione di quello successivo.
+
+Il riepilogo include i cicli con inizio e fine osservati sul bus. Se manca la potenza durante un tratto del ciclo, la durata resta valida e il consumo del ciclo risulta sconosciuto. I riepiloghi completati vengono conservati durante i riavvii.
+
+### Card per la plancia
+
+Apri la plancia in modifica, scegli **Aggiungi scheda → Manuale** e incolla il contenuto della [card Audax](example/card_audax_consumi.yaml). Se l'hai già aggiunta, sostituisci il suo YAML con quello aggiornato. La card rileva automaticamente le entità di Modbus Sniffer e mostra i contatori di oggi e il riepilogo sbrinamenti. Se hai più Audax, imposta la variabile `audax` nel codice della card al nome del dispositivo o all'ID di una delle sue entità. [Documentazione della scheda Markdown](https://www.home-assistant.io/dashboards/markdown/)
+
+**Quota dei consumi di oggi** divide l'energia elettrica dello sbrinamento per la somma dei kWh attribuiti oggi a tutte e cinque le fasi, compreso OFF. La card mostra `—` se il totale è zero o un contatore giornaliero è indisponibile.
+
 ## Quando aggiornare i sensori
 
 Nella configurazione iniziale e nelle **Opzioni** trovi **Aggiorna le scritture solo dopo conferma**. In YAML la stessa opzione si chiama `confirm_writes` e si applica ai sensori del blocco.

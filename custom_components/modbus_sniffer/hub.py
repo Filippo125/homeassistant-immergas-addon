@@ -15,6 +15,8 @@ from .const import (
     ATTR_RAW_VALUE,
     ATTR_REGISTER,
     ATTR_UNIT_ID,
+    DATA_HUB,
+    DATA_LISTENERS,
     MODE_TCP,
     MODE_UDP,
     SIGNAL_REGISTER_UPDATE,
@@ -28,6 +30,17 @@ from .parser import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def async_release_hub(data: dict, hub_key: tuple[str, str, int]) -> None:
+    """Ferma il listener di rete quando termina l'ultimo utilizzo."""
+    listeners = data[DATA_LISTENERS]
+    count = listeners.get(hub_key, 0)
+    if count > 1:
+        listeners[hub_key] = count - 1
+    elif count == 1:
+        listeners.pop(hub_key)
+        await data[DATA_HUB].pop(hub_key).async_stop()
 
 
 @dataclass

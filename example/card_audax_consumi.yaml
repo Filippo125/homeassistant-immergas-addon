@@ -1,0 +1,76 @@
+type: markdown
+title: Audax · Consumi e tempi di oggi
+content: |
+  {# Facoltativo: indica il nome del dispositivo o l'ID di una sua entità. #}
+  {%- set audax = '' -%}
+  {%- set modbus = integration_entities('modbus_sniffer') | list -%}
+  {%- set contatori = modbus | select('search', '_(consumo|tempo)_.*_oggi(_[0-9]+)?$') | sort -%}
+  {%- set riferimento = audax or (contatori | select('has_value') | first
+    | default(contatori | first | default(''))) -%}
+  {%- set dispositivo = device_id(riferimento) if riferimento else none -%}
+  {%- set entita = device_entities(dispositivo) | select('in', modbus) | list
+    if dispositivo else [] -%}
+  {%- set cicli = entita | select('search', '_cicli_sbrinamento_oggi(_[0-9]+)?$') | list -%}
+  {%- set fasi = [
+    ('riscaldamento', 'Riscaldamento', 'fire'),
+    ('raffreddamento', 'Raffreddamento', 'snowflake'),
+    ('sbrinamento', 'Sbrinamento', 'snowflake-melt'),
+    ('solo_circolatore', 'Solo circolatore', 'pump'),
+    ('off', 'OFF', 'power-standby')
+  ] -%}
+  {%- macro sensore(suffisso) -%}
+    {{ entita | select('search', '_' ~ suffisso ~ '(_[0-9]+)?$') | first | default('') }}
+  {%- endmacro -%}
+  {%- macro valore(suffisso) -%}
+    {%- set id = sensore(suffisso) -%}
+    {%- if not id or not has_value(id) -%}
+      —
+    {%- elif state_attr(id, 'unit_of_measurement') == 'h' -%}
+      {%- set minuti = (states(id) | float * 60) | round | int -%}
+      {{ '%d h %02d min' | format(minuti // 60, minuti % 60) }}
+    {%- else -%}
+      {{ states(id, rounded=true, with_unit=true) }}
+    {%- endif -%}
+  {%- endmacro -%}
+  {%- if entita -%}
+  {%- set in_wh = {
+    'mWh': 0.001, 'Wh': 1, 'kWh': 1e3, 'MWh': 1e6, 'GWh': 1e9, 'TWh': 1e12,
+    'J': 1 / 3600, 'kJ': 1e3 / 3600, 'MJ': 1e6 / 3600, 'GJ': 1e9 / 3600,
+    'cal': 4.184 / 3600, 'kcal': 4184 / 3600, 'Mcal': 4.184e6 / 3600, 'Gcal': 4.184e9 / 3600
+  } -%}
+  {%- set consumi = namespace(totale=0, sbrinamento=0, letture=0) -%}
+  {%- for fase, _, _ in fasi -%}
+    {%- set id = sensore('consumo_' ~ fase ~ '_oggi') -%}
+    {%- set energia = states(id) if id else none -%}
+    {%- set fattore = in_wh.get(state_attr(id, 'unit_of_measurement')) if id else none -%}
+    {%- if fattore is not none and is_number(energia) -%}
+      {%- set wh = (energia | float) * fattore -%}
+      {%- set consumi.totale = consumi.totale + wh -%}
+      {%- set consumi.letture = consumi.letture + 1 -%}
+      {%- if fase == 'sbrinamento' -%}
+        {%- set consumi.sbrinamento = wh -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- set quota = '—' -%}
+  {%- if consumi.letture == fasi | count and consumi.totale > 0 -%}
+    {%- set percentuale = 100 * consumi.sbrinamento / consumi.totale -%}
+    {%- set quota = ('%.1f' | format(percentuale) | replace('.', ',')) ~ '%' -%}
+  {%- endif -%}
+  | Fase | Consumo | Durata |
+  | :--- | ---: | ---: |
+  {% for fase, nome, icona in fasi -%}
+  | <ha-icon icon="mdi:{{ icona }}"></ha-icon> {{ nome }} | {{ valore('consumo_' ~ fase ~ '_oggi') }} | {{ valore('tempo_' ~ fase ~ '_oggi') }} |
+  {% endfor %}
+
+  ### Sbrinamenti
+
+  - **Quota dei consumi di oggi** {{ quota }}
+  {% if cicli -%}
+  - **Cicli completati oggi** {{ valore('cicli_sbrinamento_oggi') }}
+  - **Durata media oggi** {{ valore('durata_media_sbrinamento_oggi') }}
+  - **Consumo ultimo ciclo** {{ valore('consumo_ultimo_sbrinamento') }}
+  {%- endif %}
+  {%- else -%}
+  Nessun contatore per fase trovato. Controlla il sensore di potenza nelle opzioni di Modbus Sniffer e l'eventuale riferimento `audax` nella card.
+  {%- endif %}

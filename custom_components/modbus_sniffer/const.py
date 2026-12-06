@@ -25,6 +25,7 @@ CONF_DEVICE = "device"
 CONF_UNIT_ID = "unit_id"
 CONF_INCLUDE_DEFAULTS = "include_defaults"
 CONF_CONFIRM_WRITES = "confirm_writes"
+CONF_POWER_SENSOR = "power_sensor"
 CONF_CONNECTION_MODE = "connection_mode"
 CONF_TCP_HOST = "tcp_host"
 CONF_TCP_PORT = "tcp_port"
@@ -54,6 +55,16 @@ ATTR_REGISTER = "register"
 ATTR_RAW_VALUE = "raw_value"
 ATTR_UNIT_ID = "unit_id"
 ATTR_LAST_UPDATE = "last_update"
+
+AUDAX_STATUS_REGISTER = 0x003F
+AUDAX_DEFROST_PHASE = 7
+AUDAX_PHASES = {
+    1: "Raffreddamento",
+    2: "Riscaldamento",
+    AUDAX_DEFROST_PHASE: "Sbrinamento",
+    21: "OFF",
+    22: "Solo circolatore",
+}
 
 # Riscontri sul pannello Audax del 4 dicembre 2026, aggiunti nella config entry v6.
 AUDAX_PANEL_SENSORS = [
@@ -197,14 +208,8 @@ DEFAULT_SENSOR_TEMPLATES_BY_DEVICE = {
         },
         {
             CONF_NAME: "Stato",
-            CONF_REGISTER: 0x003F,
-            CONF_STATE_MAP: {
-                1: "Raffreddamento",
-                2: "Riscaldamento",
-                7: "Sbrinamento",
-                21: "OFF",
-                22: "Solo circolatore",
-            },
+            CONF_REGISTER: AUDAX_STATUS_REGISTER,
+            CONF_STATE_MAP: AUDAX_PHASES,
         },
         {
             CONF_NAME: "Temperatura refrigerante sullo scambiatore",
